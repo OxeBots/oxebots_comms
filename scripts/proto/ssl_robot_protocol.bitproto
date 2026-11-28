@@ -52,6 +52,12 @@ const MSG_TYPE_TELEMETRY = 2;
 // Explicit telemetry request from base station to a specific robot
 const MSG_TYPE_TELEMETRY_REQ = 3;
 
+// payload gathering multiple robots cmds
+const MSG_TYPE_TEAM_VEL_CMD = 4;
+
+// config max robots
+const TEAM_VEL_CMD_MAX_ROBOTS = 3;
+
 // ---------------------------------------------------------------------------
 // Config flag constants (bitmask for config_flags field in RobotConfig)
 // ---------------------------------------------------------------------------
@@ -70,6 +76,18 @@ const CONFIG_FLAG_RESET_NVS = 8;
 
 // Full NVS erase — all namespaces, all keys
 const CONFIG_FLAG_FACTORY_RESET = 16;
+
+// Switch robot RF channel(s), persisted to NVS.
+// Encoding of RobotConfig.param (uint16):
+//   - Legacy same-channel (bit 15 == 0): downlink = uplink = (param & 0x7F)
+//   - Full-duplex split-channel (bit 15 == 1):
+//       downlink (robot RX / base TX) = (param & 0x7F)
+//       uplink   (robot TX / base RX) = ((param >> 8) & 0x7F)
+const CONFIG_FLAG_SET_CHANNEL = 32;
+
+// Set ToF ball-in-kicker trigger distance threshold in millimeters (persisted to NVS).
+// RobotConfig.param carries the raw ToF distance threshold in mm (20..300 mm; default 60 mm).
+const CONFIG_FLAG_SET_TOF_THRESHOLD = 64;
 
 // ---------------------------------------------------------------------------
 // Error flag constants (bitmask for error_flags field in RobotTelemetry)
@@ -160,9 +178,21 @@ message RobotTelemetryRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Sensor status flag constants (bitmask for sensor_flags in RobotTelemetry)
+// ---------------------------------------------------------------------------
+
+// Bit 0: VL53L5CX Time-of-Flight sensor producing fresh frames
+const SENSOR_FLAG_TOF_ONLINE     = 1;
+// Bit 1: Ball visible in the ToF approach/guidance zone
+const SENSOR_FLAG_BALL_VISIBLE   = 2;
+// Bit 2: Ball confirmed in the kicker mouth (ready to kick)
+const SENSOR_FLAG_BALL_IN_KICKER = 4;
+
+// ---------------------------------------------------------------------------
 // RobotTelemetry — robot → base station (reply to RobotTelemetryRequest only)
 //
-// Size: 5 (Header) + 12 (robot_pose) + 1 (battery_percentage) + 2 (kicker_voltage) + 2 (error_flags) = 22 bytes  ✓
+// Size: 5 (Header) + 12 (robot_pose) + 1 (battery_percentage) + 2 (kicker_voltage)
+//       + 2 (error_flags) + 1 (sensor_flags) + 2 (ball_distance_mm) = 25 bytes  ✓
 // ---------------------------------------------------------------------------
 message RobotTelemetry {
     Header header              = 1;  // Message header (msg_type, robot_id, timestamp)
@@ -170,4 +200,17 @@ message RobotTelemetry {
     uint8  battery_percentage  = 3;  // 0–100 %
     uint16 kicker_voltage      = 4;  // Voltage in 0.01 V units (e.g. 1650 = 16.50 V)
     uint16 error_flags         = 5;  // Bitmask of ERROR_* constants
+    uint8  sensor_flags        = 6;  // Bitmask of SENSOR_FLAG_* constants
+    int16  ball_distance_mm    = 7;  // Distance ahead of kicker in mm (-1 when not visible)
 }
+
+// new msg to high freq comm
+
+message SingleRobotVelCmd{
+    uint4 robot_id = 1; // 0.5 bytes
+    int12 vx = 2; // 1.5 bytes
+    int12 vy = 3; // 1.5 bytes
+    int11 vw = 4; //
+    uint7 kick_velocity = 5; //
+    uint2 flags = 6; //
+} // 48 bits = 6 bytes

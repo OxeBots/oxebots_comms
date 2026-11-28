@@ -83,6 +83,14 @@ MSG_TYPE_TELEMETRY: int = 2
 MSG_TYPE_TELEMETRY_REQ: int = 3
 
 
+# payload gathering multiple robots cmds
+MSG_TYPE_TEAM_VEL_CMD: int = 4
+
+
+# config max robots
+TEAM_VEL_CMD_MAX_ROBOTS: int = 3
+
+
 # Assign a new robot ID (new ID provided in robot_id field of RobotConfig)
 CONFIG_FLAG_SET_ID: int = 1
 
@@ -101,6 +109,20 @@ CONFIG_FLAG_RESET_NVS: int = 8
 
 # Full NVS erase — all namespaces, all keys
 CONFIG_FLAG_FACTORY_RESET: int = 16
+
+
+# Switch robot RF channel(s), persisted to NVS.
+# Encoding of RobotConfig.param (uint16):
+# - Legacy same-channel (bit 15 == 0): downlink = uplink = (param & 0x7F)
+# - Full-duplex split-channel (bit 15 == 1):
+# downlink (robot RX / base TX) = (param & 0x7F)
+# uplink   (robot TX / base RX) = ((param >> 8) & 0x7F)
+CONFIG_FLAG_SET_CHANNEL: int = 32
+
+
+# Set ToF ball-in-kicker trigger distance threshold in millimeters (persisted to NVS).
+# RobotConfig.param carries the raw ToF distance threshold in mm (20..300 mm; default 60 mm).
+CONFIG_FLAG_SET_TOF_THRESHOLD: int = 64
 
 
 # Bit 0:  Communication loss with base station
@@ -529,17 +551,30 @@ class RobotTelemetryRequest(bp.MessageBase):
         return
 
 
+# Bit 0: VL53L5CX Time-of-Flight sensor producing fresh frames
+SENSOR_FLAG_TOF_ONLINE: int = 1
+
+
+# Bit 1: Ball visible in the ToF approach/guidance zone
+SENSOR_FLAG_BALL_VISIBLE: int = 2
+
+
+# Bit 2: Ball confirmed in the kicker mouth (ready to kick)
+SENSOR_FLAG_BALL_IN_KICKER: int = 4
+
+
 @dataclass
 class RobotTelemetry(bp.MessageBase):
     """
     ---------------------------------------------------------------------------
     RobotTelemetry — robot → base station (reply to RobotTelemetryRequest only)
     
-    Size: 5 (Header) + 12 (robot_pose) + 1 (battery_percentage) + 2 (kicker_voltage) + 2 (error_flags) = 22 bytes  ✓
+    Size: 5 (Header) + 12 (robot_pose) + 1 (battery_percentage) + 2 (kicker_voltage)
+    + 2 (error_flags) + 1 (sensor_flags) + 2 (ball_distance_mm) = 25 bytes  ✓
     ---------------------------------------------------------------------------
     """
     # Number of bytes to serialize class RobotTelemetry
-    BYTES_LENGTH: ClassVar[int] = 22
+    BYTES_LENGTH: ClassVar[int] = 25
 
     header: Header = field(default_factory=Header) # 40bit
     # Message header (msg_type, robot_id, timestamp)
@@ -550,6 +585,10 @@ class RobotTelemetry(bp.MessageBase):
     kicker_voltage: int = 0 # 16bit
     # Voltage in 0.01 V units (e.g. 1650 = 16.50 V)
     error_flags: int = 0 # 16bit
+    # Bitmask of ERROR_* constants
+    sensor_flags: int = 0 # 8bit
+    # Bitmask of SENSOR_FLAG_* constants
+    ball_distance_mm: int = 0 # 16bit
 
     def __post_init__(self):
         pass
@@ -565,8 +604,10 @@ class RobotTelemetry(bp.MessageBase):
             bp.MessageFieldProcessor(3, bp.Uint(8)),
             bp.MessageFieldProcessor(4, bp.Uint(16)),
             bp.MessageFieldProcessor(5, bp.Uint(16)),
+            bp.MessageFieldProcessor(6, bp.Uint(8)),
+            bp.MessageFieldProcessor(7, bp.Int(16)),
         ]
-        return bp.MessageProcessor(False, 176, field_processors)
+        return bp.MessageProcessor(False, 200, field_processors)
 
     def bp_set_byte(self, di: bp.DataIndexer, lshift: int, b: bp.byte) -> None:
         if di.field_number == 3:
@@ -575,6 +616,10 @@ class RobotTelemetry(bp.MessageBase):
             self.kicker_voltage |= (int(b) << lshift)
         if di.field_number == 5:
             self.error_flags |= (int(b) << lshift)
+        if di.field_number == 6:
+            self.sensor_flags |= (int(b) << lshift)
+        if di.field_number == 7:
+            self.ball_distance_mm |= bp.int16((int(b) << lshift))
         return
 
     def bp_get_byte(self, di: bp.DataIndexer, rshift: int) -> bp.byte:
@@ -584,6 +629,10 @@ class RobotTelemetry(bp.MessageBase):
             return (self.kicker_voltage >> rshift) & 255
         if di.field_number == 5:
             return (self.error_flags >> rshift) & 255
+        if di.field_number == 6:
+            return (self.sensor_flags >> rshift) & 255
+        if di.field_number == 7:
+            return (self.ball_distance_mm >> rshift) & 255
         return bp.byte(0)  # Won't reached
 
     def bp_get_accessor(self, di: bp.DataIndexer) -> bp.Accessor:
@@ -612,4 +661,106 @@ class RobotTelemetry(bp.MessageBase):
         self.bp_processor().process(ctx, bp.NIL_DATA_INDEXER, self)
 
     def bp_process_int(self, di: bp.DataIndexer) -> None:
+        return
+
+
+@dataclass
+class SingleRobotVelCmd(bp.MessageBase):
+    # Number of bytes to serialize class SingleRobotVelCmd
+    BYTES_LENGTH: ClassVar[int] = 6
+
+    robot_id: int = 0 # 4bit
+    # 0.5 bytes
+    vx: int = 0 # 12bit
+    # 1.5 bytes
+    vy: int = 0 # 12bit
+    # 1.5 bytes
+    vw: int = 0 # 11bit
+    # 
+    kick_velocity: int = 0 # 7bit
+    # 
+    flags: int = 0 # 2bit
+
+    def __post_init__(self):
+        pass
+
+    @staticmethod
+    def dict_factory(kv_pairs):
+        return {k: v for k, v in kv_pairs if not k.startswith('_enum_field_proxy__')}
+
+    def bp_processor(self) -> bp.Processor:
+        field_processors: List[bp.Processor] = [
+            bp.MessageFieldProcessor(1, bp.Uint(4)),
+            bp.MessageFieldProcessor(2, bp.Int(12)),
+            bp.MessageFieldProcessor(3, bp.Int(12)),
+            bp.MessageFieldProcessor(4, bp.Int(11)),
+            bp.MessageFieldProcessor(5, bp.Uint(7)),
+            bp.MessageFieldProcessor(6, bp.Uint(2)),
+        ]
+        return bp.MessageProcessor(False, 48, field_processors)
+
+    def bp_set_byte(self, di: bp.DataIndexer, lshift: int, b: bp.byte) -> None:
+        if di.field_number == 1:
+            self.robot_id |= (int(b) << lshift)
+        if di.field_number == 2:
+            self.vx |= bp.int16((int(b) << lshift))
+        if di.field_number == 3:
+            self.vy |= bp.int16((int(b) << lshift))
+        if di.field_number == 4:
+            self.vw |= bp.int16((int(b) << lshift))
+        if di.field_number == 5:
+            self.kick_velocity |= (int(b) << lshift)
+        if di.field_number == 6:
+            self.flags |= (int(b) << lshift)
+        return
+
+    def bp_get_byte(self, di: bp.DataIndexer, rshift: int) -> bp.byte:
+        if di.field_number == 1:
+            return (self.robot_id >> rshift) & 255
+        if di.field_number == 2:
+            return (self.vx >> rshift) & 255
+        if di.field_number == 3:
+            return (self.vy >> rshift) & 255
+        if di.field_number == 4:
+            return (self.vw >> rshift) & 255
+        if di.field_number == 5:
+            return (self.kick_velocity >> rshift) & 255
+        if di.field_number == 6:
+            return (self.flags >> rshift) & 255
+        return bp.byte(0)  # Won't reached
+
+    def bp_get_accessor(self, di: bp.DataIndexer) -> bp.Accessor:
+        return bp.NilAccessor() # Won't reached
+
+    def encode(self) -> bytearray:
+        """
+        Encode this object to bytearray.
+        """
+        s = bytearray(self.BYTES_LENGTH)
+        ctx = bp.ProcessContext(True, s)
+        self.bp_processor().process(ctx, bp.NIL_DATA_INDEXER, self)
+        return ctx.s
+
+    def decode(self, s: bytearray) -> None:
+        """
+        Decode given bytearray s to this object.
+        :param s: A bytearray with length at least `BYTES_LENGTH`.
+        """
+        assert len(s) >= self.BYTES_LENGTH, bp.NotEnoughBytes()
+        ctx = bp.ProcessContext(False, s)
+        self.bp_processor().process(ctx, bp.NIL_DATA_INDEXER, self)
+
+    def bp_process_int(self, di: bp.DataIndexer) -> None:
+        if di.field_number == 2:
+            if (self.vx >> 11) & 1:
+                self.vx |= -4096
+            return
+        if di.field_number == 3:
+            if (self.vy >> 11) & 1:
+                self.vy |= -4096
+            return
+        if di.field_number == 4:
+            if (self.vw >> 10) & 1:
+                self.vw |= -2048
+            return
         return

@@ -898,6 +898,7 @@ void print_cli_help()
               << "  auto_channel                                       -> Escaneia e migra para o par ótimo (TX+RX)\n"
               << "  hunt_radio [quick|full]                            -> Varre canais recentes + 0..125 e captura robôs\n"
               << "  set_id <target_id|broadcast> <new_id>              -> Altera ID do robô (até 15 tentativas + verificação)\n"
+              << "  tof_thresh <robot_id|broadcast> <mm>               -> Configura limiar de chute do ToF (20..300 mm, padrão 60, salvo em NVS)\n"
               << "  calibrate [<robot_id>|broadcast]                   -> Calibração de rodas/PID\n"
               << "  calibrate_mag [<robot_id>|broadcast]               -> Calibração do magnetômetro\n"
               << "  reset_nvs [<robot_id>|broadcast]                   -> Reseta ID e canais do robô\n"
@@ -1010,6 +1011,46 @@ void run_interactive_cli(oxebots_comms::BaseStationClient& client)
                           << std::endl;
                 continue;
             }
+            if (parts[0] == "tof_thresh" || parts[0] == "tof_threshold" || parts[0] == "set_tof") {
+                if (parts.size() < 3) {
+                    std::cout << C_YELLOW
+                              << "Uso: tof_thresh <robot_id|broadcast> <mm>  (20..300 mm, padrão 60)"
+                              << C_RESET << std::endl;
+                    continue;
+                }
+                const uint8_t target = parse_robot_id_token(parts[1]);
+                const int thresh_mm = std::stoi(parts[2]);
+                if (thresh_mm < 20 || thresh_mm > 300) {
+                    std::cout << C_RED << "Valor inválido (" << thresh_mm
+                              << " mm). Informe entre 20 e 300 mm." << C_RESET << std::endl;
+                    continue;
+                }
+                bool ok = false;
+                struct BaseRfTxStatus st = {};
+                const int max_tries = (target == ROBOT_ID_BROADCAST) ? 3 : 5;
+                for (int attempt = 0; attempt < max_tries; ++attempt) {
+                    const bool sent = send_robot_config(
+                        client,
+                        target,
+                        CONFIG_FLAG_SET_TOF_THRESHOLD,
+                        static_cast<uint16_t>(thresh_mm),
+                        &st);
+                    if (target == ROBOT_ID_BROADCAST) {
+                        ok = ok || sent;
+                    } else if (sent && st.status == BS_TX_STATUS_OK) {
+                        ok = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                std::cout << (ok ? C_GREEN : C_RED) << (ok ? "✓ " : "✗ ")
+                          << "[TOF_THRESH] target="
+                          << (target == ROBOT_ID_BROADCAST ? "broadcast"
+                                                           : std::to_string(static_cast<int>(target)))
+                          << " -> " << thresh_mm << " mm (status=" << static_cast<int>(st.status)
+                          << ")" << C_RESET << std::endl;
+                continue;
+            }
             if (parts[0] == "calibrate" || parts[0] == "calibrate_mag" ||
                 parts[0] == "reset_nvs" || parts[0] == "factory_reset") {
                 uint8_t rid = (parts.size() > 1) ? parse_robot_id_token(parts[1]) : 0;
@@ -1031,12 +1072,19 @@ void run_interactive_cli(oxebots_comms::BaseStationClient& client)
                 struct BaseRfTxStatus tx_st = {};
                 if (send_telemetry_request_and_wait(
                         client, rid, &tel, &rtt_ms, &tx_st, CLI_TELEMETRY_TIMEOUT_MS)) {
+                    const bool tof_on = (tel.sensor_flags & SENSOR_FLAG_TOF_ONLINE) != 0U;
+                    const bool ball_vis = (tel.sensor_flags & SENSOR_FLAG_BALL_VISIBLE) != 0U;
+                    const bool ball_kick = (tel.sensor_flags & SENSOR_FLAG_BALL_IN_KICKER) != 0U;
                     std::cout << C_GREEN << "✓ [TEL] Robô " << static_cast<int>(tel.header.robot_id)
                               << " | RTT=" << std::fixed << std::setprecision(2) << rtt_ms
                               << "ms (retries=" << static_cast<int>(tx_st.retries)
                               << ") | Batt=" << static_cast<int>(tel.battery_percentage)
                               << "% | Kicker=" << (tel.kicker_voltage / 100.0)
-                              << "V | Err=0x" << std::hex << tel.error_flags << std::dec
+                              << "V | ToF=" << (tof_on ? "ON" : "OFF")
+                              << "(vis=" << (ball_vis ? 1 : 0)
+                              << ",kick=" << (ball_kick ? 1 : 0)
+                              << ",d=" << tel.ball_distance_mm << "mm)"
+                              << " | Err=0x" << std::hex << tel.error_flags << std::dec
                               << C_RESET << std::endl;
                 } else {
                     std::cout << C_RED << "✗ [TIMEOUT] Sem resposta do Robô "
@@ -1981,6 +2029,19 @@ void Nrf24HardwareBridge::publish_telemetry(const struct RobotTelemetry& telemet
     msg.battery_percentage = telemetry_bp.battery_percentage;
     msg.kicker_voltage = static_cast<float>(telemetry_bp.kicker_voltage / 100.0);
     msg.error_flags = telemetry_bp.error_flags;
+    msg.tof_online = (telemetry_bp.sensor_flags & SENSOR_FLAG_TOF_ONLINE) != 0U;
+    msg.ball_visible = (telemetry_bp.sensor_flags & SENSOR_FLAG_BALL_VISIBLE) != 0U;
+    msg.ball_detected = (telemetry_bp.sensor_flags & SENSOR_FLAG_BALL_IN_KICKER) != 0U;
+    msg.ball_distance_mm = telemetry_bp.ball_distance_mm;
+    if (!msg.tof_online || (telemetry_bp.error_flags & ERROR_TOF_FAIL) != 0U) {
+        RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *this->get_clock(), 3000,
+            "Robô %u reportou sensor ToF offline/falho (error_flags=0x%04x, sensor_flags=0x%02x). "
+            "Usando fallback de disparo imediato.",
+            static_cast<unsigned>(msg.robot_id),
+            static_cast<unsigned>(msg.error_flags),
+            static_cast<unsigned>(telemetry_bp.sensor_flags));
+    }
     telemetry_pub_->publish(msg);
 }
 
