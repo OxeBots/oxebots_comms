@@ -131,6 +131,19 @@ if(BUILD_TESTING)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
 
+    ament_add_gtest(test_base_station_client
+        test/test_base_station_client.cpp
+        src/base_station_client.cpp
+    )
+    ament_target_dependencies(test_base_station_client
+        oxebots_interfaces
+    )
+    target_link_libraries(test_base_station_client ${LIBSERIALPORT_LIBRARIES})
+    target_include_directories(test_base_station_client PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        ${LIBSERIALPORT_INCLUDE_DIRS}
+    )
+
     ament_add_gtest(test_channel_migration
         test/test_channel_migration.cpp
     )

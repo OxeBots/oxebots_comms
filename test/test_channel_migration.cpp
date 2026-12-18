@@ -95,3 +95,26 @@ TEST(ChannelMigrationTest, RxOnlyMigrationRequiresTelemetryConfirmation)
     EXPECT_TRUE(mach.is_robot_confirmed(1));
     EXPECT_FALSE(mach.summary().rollback_required);
 }
+
+TEST(ChannelMigrationTest, AbortKeepsTargetOnlyIfSomeRobotConfirmed)
+{
+    ChannelMigrationMachine none;
+    none.start(76, 90, 104, 118, {0, 1}, 15, 40, true);
+    none.tick(0);
+    none.abort();
+    EXPECT_FALSE(none.is_active());
+    EXPECT_TRUE(none.summary().rollback_required);
+    EXPECT_EQ(none.summary().final_tx_channel, 76U);
+    EXPECT_EQ(none.summary().final_rx_channel, 90U);
+
+    ChannelMigrationMachine partial;
+    partial.start(76, 90, 104, 118, {0, 1}, 15, 40, true);
+    partial.tick(0);
+    partial.on_new_channel_ack(0);
+    partial.abort();
+    EXPECT_FALSE(partial.is_robot_pending(1));
+    EXPECT_EQ(partial.summary().final_tx_channel, 104U);
+    EXPECT_EQ(partial.summary().final_rx_channel, 118U);
+    ASSERT_EQ(partial.summary().unconfirmed_ids.size(), 1U);
+    EXPECT_EQ(partial.summary().unconfirmed_ids[0], 1U);
+}

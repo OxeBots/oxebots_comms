@@ -36,6 +36,7 @@ constexpr int TELEMETRY_TIMEOUT_MS      = 20;    // ESP32 Base RTT is ~2-5 ms
 constexpr int CLI_TELEMETRY_TIMEOUT_MS  = 80;
 constexpr int OFFLINE_PROBE_INTERVAL_MS = 1000;  // 1 Hz hot-plug probe for offline robots
 constexpr int ASYNC_SCAN_TIMEOUT_MS     = 5000;
+constexpr int RECONNECT_INTERVAL_MS     = 1000;  // Intervalo entre tentativas após queda do USB
 
 constexpr std::array<uint8_t, 4> DEFAULT_ADDR_SUFFIX = {0xC6, 0x9A, 0xD3, 0xE5};
 constexpr uint8_t DEFAULT_BASE_ADDR_LSB = 0xB4;
@@ -1196,6 +1197,8 @@ Nrf24HardwareBridge::Nrf24HardwareBridge(bool enable_ros_loop)
                                       : g_override_port;
     const int baud =
         (g_override_baud > 0) ? g_override_baud : this->get_parameter("serial_baud").as_int();
+    port_spec_ = port_spec;
+    serial_baud_ = baud;
     const std::string command_mode = this->get_parameter("command_mode").as_string();
     telemetry_request_interval_ = this->get_parameter("telemetry_request_interval").as_int();
     max_kick_speed_ = oxebots_comms::sanitize_max_kick_speed(
@@ -1867,9 +1870,99 @@ void Nrf24HardwareBridge::send_trajectory_setpoint(
     }
 }
 
+void Nrf24HardwareBridge::handle_connection_lost()
+{
+    connection_lost_ = true;
+    next_reconnect_at_ = std::chrono::steady_clock::now();
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "%sBase Station desconectada: %s. Tentando reconectar...%s",
+        C_RED.c_str(),
+        base_client_.last_error().c_str(),
+        C_RESET.c_str());
+
+    if (scan_in_progress_) {
+        scan_in_progress_ = false;
+        pending_scan_req_.reset();
+        if (auto hdr = std::move(pending_scan_header_)) {
+            ScanSrv::Response resp;
+            resp.success = false;
+            resp.current_tx_channel = base_info_.channel;
+            resp.current_rx_channel = base_info_.rx_channel;
+            resp.message = "Base Station desconectada durante o scan";
+            scan_srv_->send_response(*hdr, resp);
+        }
+    }
+
+    if (migration_.is_active()) {
+        migration_.abort();
+        const auto sum = migration_.summary();
+        // Canal a restaurar na reconexão: onde estão os robôs que confirmaram (ou o antigo).
+        base_info_.channel = sum.final_tx_channel;
+        base_info_.rx_channel = sum.final_rx_channel;
+        if (auto hdr = std::move(pending_migrate_header_)) {
+            MigrateSrv::Response resp;
+            resp.accepted = false;
+            resp.all_confirmed = false;
+            resp.active_tx_channel = base_info_.channel;
+            resp.active_rx_channel = base_info_.rx_channel;
+            resp.confirmed_ids = sum.confirmed_ids;
+            resp.unconfirmed_ids = sum.unconfirmed_ids;
+            resp.message = "Base Station desconectada durante a migração";
+            migrate_srv_->send_response(*hdr, resp);
+        }
+    }
+}
+
+void Nrf24HardwareBridge::try_reconnect()
+{
+    if (std::chrono::steady_clock::now() < next_reconnect_at_) return;
+
+    bool restored = base_client_.connect(port_spec_, serial_baud_);
+    if (restored) {
+        if (base_info_.protocol_version == 0) {
+            configure_base_station();  // Nunca houve configuração válida: usa os parâmetros do YAML
+            restored = base_client_.is_connected();
+        } else {
+            // Volta ao último canal em uso, e não ao do YAML: os robôs podem ter migrado.
+            restored = apply_base_channels(base_info_.channel, base_info_.rx_channel, false);
+        }
+    }
+    // Nunca transmite ordens de movimento/chute/calibração anteriores à reconexão.
+    pending_commands_.clear();
+    pending_calibrations_.clear();
+
+    if (!restored) {
+        RCLCPP_WARN_THROTTLE(
+            this->get_logger(),
+            *this->get_clock(),
+            5000,
+            "Base Station ainda indisponível: %s",
+            base_client_.last_error().c_str());
+        base_client_.disconnect();
+        next_reconnect_at_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(RECONNECT_INTERVAL_MS);
+        return;
+    }
+
+    connection_lost_ = false;
+    RCLCPP_INFO(
+        this->get_logger(),
+        "%sBase Station reconectada em %s (TX=%u, RX=%u).%s",
+        C_GREEN.c_str(),
+        base_client_.port_name().c_str(),
+        base_info_.channel,
+        base_info_.rx_channel,
+        C_RESET.c_str());
+}
+
 void Nrf24HardwareBridge::tx_timer_callback()
 {
-    if (!base_client_.is_connected()) return;
+    if (!base_client_.is_connected()) {
+        if (!connection_lost_) handle_connection_lost();
+        try_reconnect();
+        return;
+    }
 
     // 1. Poll background RX scan completion (never blocks TX!)
     poll_async_scan();

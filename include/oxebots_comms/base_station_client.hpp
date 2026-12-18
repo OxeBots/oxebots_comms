@@ -85,6 +85,8 @@ private:
     bool write_frame(uint8_t msg_type, const uint8_t* payload, std::size_t len);
     bool poll_once(int timeout_ms);
     void dispatch_frame(const DecodedBaseFrame& frame);
+    // Fecha a porta após queda do USB; is_connected() passa a ser false e last_error() traz o motivo.
+    void mark_connection_lost(const std::string& reason);
 
     int fd_ = -1;
     std::string port_name_;

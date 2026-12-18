@@ -220,6 +220,13 @@ bool BaseStationClient::open_port(const std::string& port, int baud)
     return true;
 }
 
+void BaseStationClient::mark_connection_lost(const std::string& reason)
+{
+    const std::string port = port_name_;
+    disconnect();
+    last_error_ = port + ": conexao perdida (" + reason + ")";
+}
+
 bool BaseStationClient::write_frame(uint8_t msg_type, const uint8_t* payload, std::size_t len)
 {
     if (fd_ < 0) return false;
@@ -233,8 +240,18 @@ bool BaseStationClient::write_frame(uint8_t msg_type, const uint8_t* payload, st
             total += static_cast<std::size_t>(n);
             continue;
         }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            mark_connection_lost(std::strerror(errno));
+            return false;
+        }
         struct pollfd pfd = {fd_, POLLOUT, 0};
         if (poll(&pfd, 1, 20) <= 0) {
+            return false;
+        }
+        // Com o USB removido, poll() retorna na hora com erro: sem esta checagem o laço nunca termina.
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            mark_connection_lost("porta desconectada na escrita");
             return false;
         }
     }
@@ -298,12 +315,18 @@ bool BaseStationClient::poll_once(int timeout_ms)
     if (fd_ < 0) return false;
     struct pollfd pfd = {fd_, POLLIN, 0};
     const int ret = poll(&pfd, 1, timeout_ms);
-    if (ret <= 0 || !(pfd.revents & POLLIN)) {
+    if (ret <= 0) {
         return false;
     }
+    const bool hung_up = (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
     uint8_t buf[512];
-    const ssize_t n = read(fd_, buf, sizeof(buf));
+    const ssize_t n = (pfd.revents & POLLIN) ? read(fd_, buf, sizeof(buf)) : 0;
     if (n <= 0) {
+        const bool read_error =
+            n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+        if (hung_up || read_error) {
+            mark_connection_lost("porta desconectada na leitura");
+        }
         return false;
     }
     decoder_.feed(buf, static_cast<std::size_t>(n), [this](const DecodedBaseFrame& frame) {
@@ -318,7 +341,7 @@ bool BaseStationClient::ping(struct BaseInfo* out_info, int timeout_ms)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     auto next_send = std::chrono::steady_clock::time_point{};
 
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_send) {
             struct BasePing msg = {};
@@ -361,7 +384,7 @@ bool BaseStationClient::get_info(struct BaseInfo* out_info, int timeout_ms)
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         if (!info_queue_.empty()) {
             if (out_info != nullptr) *out_info = info_queue_.front();
             info_queue_.pop_front();
@@ -389,7 +412,7 @@ bool BaseStationClient::set_config(
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         if (!info_queue_.empty()) {
             if (out_info != nullptr) *out_info = info_queue_.front();
             info_queue_.pop_front();
@@ -443,7 +466,7 @@ bool BaseStationClient::scan_spectrum(
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         if (pop_scan_result(out_result)) {
             return true;
         }
@@ -482,7 +505,7 @@ bool BaseStationClient::send_rf_packet(
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         while (!tx_status_queue_.empty()) {
             const struct BaseRfTxStatus st = tx_status_queue_.front();
             tx_status_queue_.pop_front();
@@ -528,7 +551,7 @@ bool BaseStationClient::send_rf_packet_on_channel(
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         while (!tx_status_queue_.empty()) {
             const struct BaseRfTxStatus st = tx_status_queue_.front();
             tx_status_queue_.pop_front();
@@ -560,7 +583,7 @@ bool BaseStationClient::wait_rf_rx(struct BaseRfRx* out_rx, int timeout_ms)
     if (pop_rf_rx(out_rx)) return true;
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (is_connected() && std::chrono::steady_clock::now() < deadline) {
         if (pop_rf_rx(out_rx)) return true;
         const int rem = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(

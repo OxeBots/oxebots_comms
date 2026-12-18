@@ -77,6 +77,13 @@ private:
 
     oxebots_comms::BaseStationClient base_client_;
     struct BaseInfo base_info_ = {};
+
+    // Reconexão automática após queda do USB da Base Station
+    std::string port_spec_;
+    int serial_baud_ = 921600;
+    bool connection_lost_ = false;
+    std::chrono::steady_clock::time_point next_reconnect_at_{};
+
     int telemetry_request_interval_ = 5;
     double max_kick_speed_ = 3.0;
 
@@ -121,6 +128,8 @@ private:
     std::vector<uint8_t> collect_active_robot_ids(const std::vector<uint8_t>& explicit_ids) const;
 
     void configure_base_station();
+    void handle_connection_lost();
+    void try_reconnect();
     bool transmit_command(const struct RobotCommand& cmd, struct BaseRfTxStatus* out_status);
     bool request_and_receive_telemetry(uint8_t robot_id);
     void publish_telemetry(const struct RobotTelemetry& telemetry_bp);

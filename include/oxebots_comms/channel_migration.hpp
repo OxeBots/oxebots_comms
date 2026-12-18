@@ -129,6 +129,10 @@ public:
         active_ = true;
     }
 
+    // Interrompe a migração (ex.: Base Station desconectada). summary() passa a indicar o canal
+    // alvo se algum robô já confirmou, ou rollback para o canal antigo se nenhum confirmou.
+    void abort() { active_ = false; }
+
     bool is_active() const { return active_; }
     uint8_t old_tx_channel() const { return old_tx_ch_; }
     uint8_t old_rx_channel() const { return old_rx_ch_; }
